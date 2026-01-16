@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="pt-br">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Gerador de Mapa (Pages + API)</title>
+  <style>
+    :root { --bg:#0b0c10; --card:#12141a; --txt:#eaeaea; --muted:#a9b0bd; --bd:#2a2f3a; }
+    body { margin:0; font-family:system-ui,Segoe UI,Arial; background:var(--bg); color:var(--txt); }
+    .wrap { max-width:1100px; margin:0 auto; padding:20px; }
+    .row { display:flex; gap:14px; flex-wrap:wrap; align-items:center; }
+    .card { background:var(--card); border:1px solid var(--bd); border-radius:14px; padding:14px; }
+    .grow { flex:1 1 520px; }
+    .controls input, .controls button, .controls select {
+      padding:10px 12px; border-radius:12px; border:1px solid var(--bd);
+      background:#0f1117; color:var(--txt);
+    }
+    .controls button { cursor:pointer; }
+    .controls button:hover { border-color:#3a4252; }
+    .hint { color:var(--muted); font-size:13px; }
+    canvas { image-rendering: pixelated; border-radius:12px; border:1px solid var(--bd); background:#0f1117; }
+    pre { margin:0; white-space:pre-wrap; word-break:break-word; color:var(--muted); }
+    .status { min-height: 18px; font-size: 13px; color: var(--muted); }
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <h2>Gerador de mapa (Cloudflare Pages + Functions)</h2>
+    <p class="hint">
+      O front (este HTML) é público. A lógica “chave” fica na API <code>/api/generateMap</code> (server-side).
+    </p>
+
+    <div class="row controls card">
+      <label class="hint">Seed:</label>
+      <input id="seed" value="123" style="width:170px" />
+      <button id="btnRand">Seed aleatória</button>
+      <button id="btnGen">Gerar novamente</button>
+
+      <label class="hint" style="margin-left:10px;">Zoom:</label>
+      <select id="zoom">
+        <option value="1">1x</option>
+        <option value="2" selected>2x</option>
+        <option value="3">3x</option>
+        <option value="4">4x</option>
+      </select>
+
+      <span class="status" id="status"></span>
+    </div>
+
+    <div class="row" style="margin-top:14px;">
+      <div class="card grow">
+        <canvas id="cv" width="640" height="480"></canvas>
+        <p class="hint" style="margin:10px 0 0">
+          Clique no canvas para ver coordenadas.
+          <span id="pick" class="hint"></span>
+        </p>
+      </div>
+
+      <div class="card" style="flex:1 1 360px;">
+        <strong>Debug</strong>
+        <div style="height:10px"></div>
+        <pre id="debug">—</pre>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const TILE = 16; // “tamanho lógico” de tile para render; ajuste conforme seu grid
+    const cv = document.getElementById("cv");
+    const ctx = cv.getContext("2d");
+    const seedEl = document.getElementById("seed");
+    const zoomEl = document.getElementById("zoom");
+    const statusEl = document.getElementById("status");
+    const debugEl = document.getElementById("debug");
+    const pickEl = document.getElementById("pick");
+
+    let lastData = null;
+
+    function setStatus(msg) { statusEl.textContent = msg || ""; }
+
+    function randomSeed() {
+      seedEl.value = String(Math.floor(Math.random() * 1e9));
+    }
+
+    function resizeCanvasForMap(w, h) {
+      const z = Number(zoomEl.value);
+      cv.width = w * TILE * z;
+      cv.height = h * TILE * z;
+      ctx.setTransform(z, 0, 0, z, 0, 0);
+      ctx.imageSmoothingEnabled = false;
+    }
+
+    // Render simples: pinta tiles com tons baseados no valor (0..N)
+    function drawGrid(data) {
+      const { width, height, grid } = data;
+      resizeCanvasForMap(width, height);
+
+      // fundo
+      ctx.fillStyle = "#0f1117";
+      ctx.fillRect(0, 0, width * TILE, height * TILE);
+
+      for (let y = 0; y < height; y++) {
+        const row = grid[y] || [];
+        for (let x = 0; x < width; x++) {
+          const v = row[x] ?? 0;
+
+          // Paleta “só pra ver”: você vai trocar pelo drawImage do tileset depois
+          const shade = 30 + (v % 10) * 18; // 30..192
+          ctx.fillStyle = `rgb(${shade},${shade},${shade})`;
+          ctx.fillRect(x * TILE, y * TILE, TILE, TILE);
+        }
+      }
+
+      // Objetos (opcional)
+      if (Array.isArray(data.objects)) {
+        for (const o of data.objects) {
+          if (!o || typeof o.x !== "number" || typeof o.y !== "number") continue;
+          ctx.fillStyle = (o.type === "npc") ? "#ffcc00" : "#00d4ff";
+          ctx.fillRect(o.x * TILE + 4, o.y * TILE + 4, TILE - 8, TILE - 8);
+        }
+      }
+    }
+
+    async function gerarNovoMapa() {
+      const seed = seedEl.value.trim() || String(Date.now());
+      setStatus("Gerando...");
+      debugEl.textContent = "—";
+
+      try {
+        const res = await fetch("/api/generateMap", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ seed })
+        });
+
+        if (!res.ok) throw new Error("HTTP " + res.status);
+        const data = await res.json();
+
+        // Esperado: { ok, seed, width, height, grid, objects? }
+        lastData = data;
+        drawGrid(data);
+        setStatus("OK (seed=" + data.seed + ")");
+
+        // Debug enxuto
+        debugEl.textContent = JSON.stringify({
+          ok: data.ok,
+          seed: data.seed,
+          width: data.width,
+          height: data.height,
+          objects: data.objects?.length ?? 0
+        }, null, 2);
+
+      } catch (e) {
+        setStatus("Erro");
+        debugEl.textContent =
+          "Falha ao chamar /api/generateMap.\n" +
+          "Você já criou functions/api/generateMap.js no Pages?\n\n" +
+          String(e);
+      }
+    }
+
+    document.getElementById("btnRand").onclick = () => { randomSeed(); gerarNovoMapa(); };
+    document.getElementById("btnGen").onclick = () => gerarNovoMapa();
+    zoomEl.onchange = () => { if (lastData) drawGrid(lastData); };
+
+    cv.addEventListener("click", (ev) => {
+      if (!lastData) return;
+      const rect = cv.getBoundingClientRect();
+      const z = Number(zoomEl.value);
+      const px = (ev.clientX - rect.left) / z;
+      const py = (ev.clientY - rect.top) / z;
+      const x = Math.floor(px / TILE);
+      const y = Math.floor(py / TILE);
+      const v = lastData.grid?.[y]?.[x];
+      pickEl.textContent = ` (x=${x}, y=${y}, v=${v})`;
+    });
+
+    // auto
+    gerarNovoMapa();
+  </script>
+</body>
+</html>
